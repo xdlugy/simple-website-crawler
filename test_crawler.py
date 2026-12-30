@@ -1,13 +1,14 @@
 """Run: python -m unittest   (needs Google Chrome; uses only local test sites)"""
 import tempfile
 import threading
+import time
 import unittest
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import crawler
-from app import is_problem, parse_delay, read_csv, sort_key
+from app import is_problem, parse_delay, parse_limit, read_csv, sort_key
 
 BLOG = """<title>Blog</title>
 <a href="/blog/post">=1+1</a> <a href="/blog/post#comments">Zażółć</a>
@@ -42,6 +43,22 @@ class Handler(BaseHTTPRequestHandler):
             body = "".join(f"<a href=/wall/{n}>{n}</a>" for n in range(9))
         elif self.path.startswith("/wall/"):
             status = 403
+        elif self.path == "/slow/":
+            body = "".join(f"<a href=/slow/{n}>{n}</a>" for n in range(8))
+        elif self.path.startswith("/slow/"):
+            with site.lock:
+                site.loading += 1
+                site.most_loading = max(site.most_loading, site.loading)
+            time.sleep(0.7)
+            with site.lock:
+                site.loading -= 1
+        elif self.path == "/pause/":
+            body = "".join(f"<a href=/pause/{n}>{n}</a>" for n in range(4))
+        elif self.path.startswith("/pause/"):
+            with site.lock:
+                site.times.append(time.monotonic())
+                if len(site.times) == 1:
+                    status, headers = 429, {"Retry-After": "3"}
         data = body.encode()
         self.send_response(status)
         for name, value in ({"Content-Type": "text/html; charset=utf-8"} | headers).items():
@@ -57,6 +74,7 @@ class Handler(BaseHTTPRequestHandler):
 def serve(external=""):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.hits, server.external = Counter(), external
+    server.lock, server.loading, server.most_loading, server.times = threading.Lock(), 0, 0, []
     server.address = f"http://127.0.0.1:{server.server_port}"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
@@ -113,6 +131,34 @@ class CrawlTest(unittest.TestCase):
         self.assertEqual(sum(row["status_code"] == "403" for row in rows), 5)
         self.assertEqual(len(rows), 10)
 
+    def test_page_limit(self):
+        for parallel in (1, 3):
+            self.site.hits.clear()
+            message, rows = self.crawl("/slow/", limit=4, parallel=parallel)
+            self.assertIn("Page limit reached: 4 URLs checked, at least 5 left", message)
+            self.assertEqual(sum(n for path, n in self.site.hits.items() if path.startswith("/slow/")), 4)
+            self.assertEqual(sum(row["error"] == "not checked" for row in rows), 5)
+
+    def test_parallel(self):
+        for parallel in (1, 4):
+            self.site.most_loading = 0
+            message, rows = self.crawl("/slow/", parallel=parallel)
+            self.assertEqual(self.site.most_loading, parallel)
+            self.assertIn("Finished: 9 URLs", message)
+            self.assertEqual({row["status_code"] for row in rows}, {"200"})
+
+    def test_slow_down_pauses_every_tab(self):
+        message, rows = self.crawl("/pause/", parallel=2)
+        self.assertEqual({row["status_code"] for row in rows}, {"200"})
+        # At most the second tab's page was already on its way; everything else waits.
+        first, *others = self.site.times
+        self.assertLessEqual(sum(t - first < 2.9 for t in others), 1)
+
+    def test_blocked_with_parallel_tabs(self):
+        message, rows = self.crawl("/wall/", parallel=3)
+        self.assertIn("Ended early", message)
+        self.assertLessEqual(sum(row["status_code"] == "403" for row in rows), 7)
+
     def test_stop_saves_results(self):
         stop = threading.Event()
         message, rows = self.crawl("/blog/", stop=stop, report=lambda *args: stop.set())
@@ -144,6 +190,11 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(parse_delay("0,5", " 2 "), (0.5, 2))
         for bad in (("", "1"), ("-1", "1"), ("3", "1"), ("nan", "1"), ("1", "inf")):
             self.assertRaises(ValueError, parse_delay, *bad)
+
+    def test_limit(self):
+        self.assertEqual([parse_limit(text) for text in ("", " 25 ")], [None, 25])
+        for bad in ("0", "-1", "1.5", "x"):
+            self.assertRaises(ValueError, parse_limit, bad)
 
     def test_table(self):
         self.assertEqual(sorted(["", "b", "100", "20"], key=sort_key), ["20", "100", "b", ""])

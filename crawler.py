@@ -1,14 +1,16 @@
 """Crawl a website with Chrome and write one CSV row per <a> link."""
+import asyncio
 import csv
 import random
+import time
 from collections import deque
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit, urlunsplit
 
-from playwright.sync_api import Error as PlaywrightError
-from playwright.sync_api import TimeoutError as PlaywrightTimeout
-from playwright.sync_api import sync_playwright
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeout
+from playwright.async_api import async_playwright
 
 COLUMNS = [
     "source_page", "link_text", "link_url", "link_type", "status_code", "final_url", "error",
@@ -107,9 +109,9 @@ def safe_cell(value):
     return value
 
 
-def load_page(context, url):
+async def load_page(context, url):
     """Open one URL. Returns (CSV fields, links on the page, Retry-After header)."""
-    page = context.new_page()
+    page = await context.new_page()
     main_responses, failed, js_errors = [], [], []
 
     def is_main(request):
@@ -140,9 +142,9 @@ def load_page(context, url):
     status, final_url, headers = "", "", {}
     try:
         try:
-            page.goto(url, wait_until="load", timeout=PAGE_TIMEOUT_MS)
-            page.wait_for_timeout(SETTLE_MS)
-            page.wait_for_load_state("load", timeout=PAGE_TIMEOUT_MS)
+            await page.goto(url, wait_until="load", timeout=PAGE_TIMEOUT_MS)
+            await page.wait_for_timeout(SETTLE_MS)
+            await page.wait_for_load_state("load", timeout=PAGE_TIMEOUT_MS)
         except PlaywrightTimeout:
             error = f"Timeout: not fully loaded in {PAGE_TIMEOUT_MS // 1000} s"
             has_document = bool(main_responses)
@@ -151,7 +153,7 @@ def load_page(context, url):
             text = exc.message
             if "Download is starting" in text or "ERR_ABORTED" in text:
                 if not main_responses:
-                    reply = context.request.head(url, timeout=PAGE_TIMEOUT_MS)
+                    reply = await context.request.head(url, timeout=PAGE_TIMEOUT_MS)
                     status, final_url, headers = reply.status, reply.url, reply.headers
             elif not (main_responses and "ERR_HTTP_RESPONSE_CODE_FAILURE" in text):
                 error = clean(text.splitlines()[0].removeprefix("Page.goto: "))
@@ -162,9 +164,9 @@ def load_page(context, url):
 
         if has_document:
             # evaluate() has no timeout, so first prove that the page still responds.
-            page.wait_for_function("() => true", timeout=5000)
-            result = page.evaluate(TIMINGS_JS)
-            links = page.evaluate(LINKS_JS)
+            await page.wait_for_function("() => true", timeout=5000)
+            result = await page.evaluate(TIMINGS_JS)
+            links = await page.evaluate(LINKS_JS)
             final_url = page.url
     except PlaywrightError as exc:
         error = error or clean(exc.message.splitlines()[0])
@@ -173,29 +175,35 @@ def load_page(context, url):
             status_code=status, final_url=final_url, error=error, failed_elements=len(failed),
             js_error_count=len(js_errors), js_errors=" | ".join(js_errors[:20]),
         )
-        page.close()
+        await page.close()
     return result, links, headers.get("retry-after")
 
 
-def crawl(start_url, whole_host, delay, csv_path, stop, report=lambda done, queued, url: None):
+def crawl(start_url, whole_host, delay, csv_path, stop, report=lambda done, queued, url: None,
+          limit=None, parallel=1):
     """Crawl and write csv_path. Returns a sentence saying how the crawl ended.
 
     whole_host: True follows the entered host and checks external links once;
                 False stays under the entered path.
-    delay: (min, max) seconds to wait between page loads.
+    delay: (min, max) seconds each tab waits before opening its next page.
     stop: threading.Event that ends the crawl early.
+    limit: most URLs to open, or None.
+    parallel: how many pages to load at once.
     """
-    start = normalise_input(start_url)
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(channel="chrome")
+    return asyncio.run(_run(normalise_input(start_url), whole_host, delay, csv_path, stop, report, limit, parallel))
+
+
+async def _run(start, whole_host, delay, csv_path, stop, report, limit, parallel):
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(channel="chrome")
         # The file stays open during the crawl so that Excel cannot lock it before the results are in.
         with open(csv_path, "w", newline="", encoding="utf-8-sig") as file:
             rows = [("", "", start, start, "internal")]  # source, text, link, URL to load, type
             results = {}
             try:
-                context = browser.new_context(accept_downloads=False, service_workers="block")
-                context.add_init_script(INIT_JS)
-                return _crawl(context, start, whole_host, delay, stop, report, rows, results)
+                context = await browser.new_context(accept_downloads=False, service_workers="block")
+                await context.add_init_script(INIT_JS)
+                return await _crawl(context, start, whole_host, delay, stop, report, limit, parallel, rows, results)
             finally:
                 writer = csv.writer(file, delimiter=DELIMITER)
                 writer.writerow(COLUMNS)
@@ -205,53 +213,68 @@ def crawl(start_url, whole_host, delay, csv_path, stop, report=lambda done, queu
                     writer.writerow([safe_cell(row.get(column, "")) for column in COLUMNS])
 
 
-def _crawl(context, start, whole_host, delay, stop, report, rows, results):
+async def _crawl(context, start, whole_host, delay, stop, report, limit, parallel, rows, results):
     host = urlsplit(start).netloc
     folder = "/" if whole_host else folder_of(urlsplit(start).path)
     queue, queued = deque([start]), {start}
     collected = set()  # final URLs whose links are already in rows
-    blocked = 0
+    blocked = opened = 0
+    resume_at = 0  # no tab loads anything before this time; set when the server asks to slow down
+    ended_early = ""
 
     def in_scope(url):
         parts = urlsplit(url)
         return parts.netloc == host and in_folder(parts.path, folder)
 
-    while queue:
-        if results:
-            stop.wait(random.uniform(*delay))
-        if stop.is_set():
-            return "Stopped. Results so far are saved."
-        url = queue.popleft()
-        report(len(results), len(queue), url)
+    def progress(text):
+        waiting = len(queue) if limit is None else min(len(queue), limit - opened)
+        report(len(results), waiting, text)
+
+    async def may_load(wait):
+        """Wait, then say whether the crawl is still going."""
+        ready_at = time.monotonic() + wait
+        while not (stop.is_set() or ended_early):
+            remaining = max(ready_at, resume_at) - time.monotonic()
+            if remaining <= 0:
+                return True
+            await asyncio.sleep(min(remaining, 0.1))
+        return False
+
+    async def visit(url):
+        nonlocal host, folder, blocked, resume_at, ended_early
+        if not await may_load(0 if url == start else random.uniform(*delay)):
+            return
+        progress(url)
         internal = url == start or urlsplit(url).netloc == host
 
         for attempt in range(MAX_RETRIES + 1):
-            result, links, retry_after = load_page(context, url)
+            result, links, retry_after = await load_page(context, url)
             if not internal or result["status_code"] not in (429, 503) or attempt == MAX_RETRIES:
                 break
-            report(len(results), len(queue), f"server asked to slow down, waiting to retry {url}")
-            if stop.wait(retry_after_seconds(retry_after)):
+            progress(f"server asked to slow down, waiting to retry {url}")
+            resume_at = max(resume_at, time.monotonic() + retry_after_seconds(retry_after))
+            if not await may_load(0):
                 break
         results[url] = result
 
         if internal and result["status_code"]:
             blocked = blocked + 1 if result["status_code"] in BLOCKED else 0
-            if blocked == MAX_BLOCKED_IN_A_ROW:
-                return (f"Ended early: the server refused {blocked} pages in a row "
-                        f"(last status {result['status_code']}). Results so far are saved. "
-                        "Try again later with a longer wait between pages.")
+            if blocked >= MAX_BLOCKED_IN_A_ROW:
+                ended_early = (f"Ended early: the server refused {blocked} pages in a row "
+                               f"(last status {result['status_code']}). Results so far are saved. "
+                               "Try again later with a longer wait between pages.")
 
         try:
             final = normalise(result["final_url"])
         except ValueError:
-            continue
+            return
         if url == start:
             # example.com may redirect to www.example.com, or /blog to /en/blog.
             host = urlsplit(final).netloc
             if not in_folder(urlsplit(final).path, folder):
                 folder = folder_of(urlsplit(final).path)
         if not internal or not in_scope(final) or final in collected:
-            continue
+            return
         collected.add(final)
 
         for text, href in links:
@@ -267,4 +290,28 @@ def _crawl(context, start, whole_host, delay, stop, report, rows, results):
                 queued.add(target)
                 queue.append(target)
 
+    # The start page is the only one queued at first, so it always settles the scope on its own.
+    tabs = set()
+    try:
+        while True:
+            while (queue and len(tabs) < parallel and (limit is None or opened < limit)
+                   and not stop.is_set() and not ended_early):
+                opened += 1
+                tabs.add(asyncio.create_task(visit(queue.popleft())))
+            if not tabs:
+                break
+            done, tabs = await asyncio.wait(tabs, return_when=asyncio.FIRST_COMPLETED)
+            for tab in done:
+                tab.result()  # raises if the browser itself failed
+    finally:
+        for tab in tabs:
+            tab.cancel()
+        await asyncio.gather(*tabs, return_exceptions=True)
+
+    if ended_early:
+        return ended_early
+    if stop.is_set():
+        return "Stopped. Results so far are saved."
+    if queue:
+        return f"Page limit reached: {len(results)} URLs checked, at least {len(queue)} left."
     return f"Finished: {len(results)} URLs checked."

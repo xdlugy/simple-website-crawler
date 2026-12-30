@@ -17,12 +17,15 @@ python -m venv .venv
 - **Only this domain and location:** entering `https://example.com/blog/` visits only pages under `/blog/`. Enter the root address to crawl the whole domain. Other links are listed as `not checked`.
 - **Every `<a>` link:** follows links across the entered domain. Links to other domains are opened once, but their own links are not followed.
 
-There is no page limit. If a site generates endless addresses (calendars, filters), press **Stop**; the results so far are saved.
+## Limits and speed
+
+- **Page limit:** the most addresses to open, external ones included. Leave it empty for no limit. Links found but not opened are listed as `not checked`. Some sites generate endless addresses (calendars, filters), so set a limit there or press **Stop**; the results so far are saved.
+- **Pages at once:** how many pages load in parallel, 1 to 8. Each tab keeps its own random wait, so 4 tabs send about 4 times as many requests. Parallel pages also compete for your connection and the server, so use 1 when load times matter.
 
 ## Avoiding bans
 
-- The app opens one page at a time and waits a random time between pages, within the range you set.
-- If the site answers 429 or 503, the app waits as long as the server asks (up to 2 minutes) and retries twice.
+- By default the app opens one page at a time and waits a random time between pages, within the range you set.
+- If the site answers 429 or 503, all tabs wait as long as the server asks (up to 2 minutes), then the page is retried, at most twice.
 - After 5 refused pages in a row (403, 429 or 503) the crawl ends and the results are saved.
 
 The app does not read `robots.txt`. Crawl sites you own or have permission to check.
@@ -44,6 +47,15 @@ One row per link. A page linked from many places is opened once and its result i
 | `js_error_count`, `js_errors` | Uncaught exceptions and console errors; the text lists the first 20 |
 
 Text that starts with `=`, `+`, `-` or `@` gets a leading `'` so that Excel does not run it as a formula.
+
+## Build the .exe
+
+```powershell
+.\.venv\Scripts\python -m pip install pyinstaller
+.\.venv\Scripts\python -m PyInstaller --onefile --windowed --name SimpleWebsiteCrawler app.py
+```
+
+The result is `dist\SimpleWebsiteCrawler.exe`. It runs without Python but still needs Google Chrome. It takes a few seconds to open because it unpacks itself first. It is not signed, so Windows SmartScreen may warn on other computers.
 
 ## Tests
 

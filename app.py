@@ -31,6 +31,16 @@ def parse_delay(low_text, high_text):
     return low, high
 
 
+def parse_limit(text):
+    """Page limit as a number, or None if the field is empty."""
+    text = text.strip()
+    if not text:
+        return None
+    if not text.isdecimal() or int(text) == 0:
+        raise ValueError("The page limit must be a whole number above 0, or empty for no limit.")
+    return int(text)
+
+
 def read_csv(path):
     with open(path, newline="", encoding="utf-8-sig") as file:
         rows = list(csv.reader(file, delimiter=DELIMITER))
@@ -66,7 +76,7 @@ class App(ctk.CTk):
         self.sorted_by = (None, False)
 
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(4, weight=1)
+        self.grid_rowconfigure(5, weight=1)
         self._build_controls()
         self._build_table()
         self.apply_theme("Dark")
@@ -96,17 +106,26 @@ class App(ctk.CTk):
         ctk.CTkRadioButton(options, text="Every <a> link (external links checked once)",
                            variable=self.whole_host, value=True).pack(side="left", padx=20)
 
-        actions = ctk.CTkFrame(self, fg_color="transparent")
-        actions.grid(row=2, column=0, sticky="w", padx=16, pady=6)
-        ctk.CTkLabel(actions, text="Wait between pages: from").pack(side="left")
-        self.delay_min = ctk.CTkEntry(actions, width=56)
+        pace = ctk.CTkFrame(self, fg_color="transparent")
+        pace.grid(row=2, column=0, sticky="w", padx=16, pady=6)
+        ctk.CTkLabel(pace, text="Wait between pages: from").pack(side="left")
+        self.delay_min = ctk.CTkEntry(pace, width=56)
         self.delay_min.insert(0, "1")
         self.delay_min.pack(side="left", padx=6)
-        ctk.CTkLabel(actions, text="to").pack(side="left")
-        self.delay_max = ctk.CTkEntry(actions, width=56)
+        ctk.CTkLabel(pace, text="to").pack(side="left")
+        self.delay_max = ctk.CTkEntry(pace, width=56)
         self.delay_max.insert(0, "3")
         self.delay_max.pack(side="left", padx=6)
-        ctk.CTkLabel(actions, text="seconds (random)").pack(side="left", padx=(0, 24))
+        ctk.CTkLabel(pace, text="seconds (random)").pack(side="left", padx=(0, 24))
+        ctk.CTkLabel(pace, text="Page limit").pack(side="left")
+        self.limit = ctk.CTkEntry(pace, width=70, placeholder_text="none")
+        self.limit.pack(side="left", padx=(6, 24))
+        ctk.CTkLabel(pace, text="Pages at once").pack(side="left")
+        self.parallel = ctk.CTkOptionMenu(pace, width=64, values=[str(n) for n in range(1, 9)])
+        self.parallel.pack(side="left", padx=6)
+
+        actions = ctk.CTkFrame(self, fg_color="transparent")
+        actions.grid(row=3, column=0, sticky="w", padx=16, pady=6)
         self.start_button = ctk.CTkButton(actions, text="Start", width=100, command=self.start)
         self.start_button.pack(side="left")
         self.stop_button = ctk.CTkButton(actions, text="Stop", width=100, command=self.stop, state="disabled")
@@ -115,7 +134,7 @@ class App(ctk.CTk):
         self.open_button.pack(side="left")
 
         progress = ctk.CTkFrame(self, fg_color="transparent")
-        progress.grid(row=3, column=0, sticky="ew", padx=16, pady=6)
+        progress.grid(row=4, column=0, sticky="ew", padx=16, pady=6)
         progress.grid_columnconfigure(0, weight=1)
         self.bar = ctk.CTkProgressBar(progress)
         self.bar.set(0)
@@ -126,7 +145,7 @@ class App(ctk.CTk):
 
     def _build_table(self):
         frame = ctk.CTkFrame(self)
-        frame.grid(row=4, column=0, sticky="nsew", padx=16, pady=(6, 16))
+        frame.grid(row=5, column=0, sticky="nsew", padx=16, pady=(6, 16))
         frame.grid_columnconfigure(0, weight=1)
         frame.grid_rowconfigure(0, weight=1)
         self.table = ttk.Treeview(frame, columns=COLUMNS, show="headings")
@@ -168,6 +187,11 @@ class App(ctk.CTk):
         except ValueError as error:
             messagebox.showerror("Check the wait time", str(error))
             return
+        try:
+            limit = parse_limit(self.limit.get())
+        except ValueError as error:
+            messagebox.showerror("Check the page limit", str(error))
+            return
         path = filedialog.asksaveasfilename(
             title="Save results as", defaultextension=".csv", initialfile="crawl.csv",
             filetypes=[("CSV file", "*.csv")],
@@ -179,14 +203,15 @@ class App(ctk.CTk):
         self.bar.set(0)
         self.status.configure(text="Starting Chrome...")
         self.worker = threading.Thread(
-            target=self.run_crawl, args=(self.url.get(), self.whole_host.get(), delay, path))
+            target=self.run_crawl, args=(self.url.get(), self.whole_host.get(), delay, path, limit, int(self.parallel.get())))
         self.worker.start()
 
-    def run_crawl(self, url, whole_host, delay, path):
+    def run_crawl(self, url, whole_host, delay, path, limit, parallel):
         """Worker thread: talks to the window only through the queue."""
         try:
             message = crawl(url, whole_host, delay, path, self.stop_event,
-                            lambda *progress: self.events.put(("progress", progress)))
+                            lambda *progress: self.events.put(("progress", progress)),
+                            limit, parallel)
             self.events.put(("done", (path, message)))
         except Exception as error:
             self.events.put(("failed", str(error)))
@@ -223,7 +248,7 @@ class App(ctk.CTk):
     def stop(self):
         self.stop_event.set()
         self.stop_button.configure(state="disabled")
-        self.status.configure(text="Stopping after the current page...")
+        self.status.configure(text="Stopping after the pages now loading...")
 
     def close(self):
         if not self.worker:
